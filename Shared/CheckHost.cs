@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net.Http;
+using System.Text.RegularExpressions;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -40,7 +41,7 @@ public class CheckHost
         if (_ru != null && DateTime.Now - _ruAt < TimeSpan.FromHours(6)) return _ru;
         try
         {
-            using var doc = JsonDocument.Parse(await _http.GetStringAsync(Base + "/nodes/hosts"));
+            using var doc = JsonDocument.Parse(await GetAsync(Base + "/nodes/hosts", 2));
             var list = new List<string>();
             if (doc.RootElement.TryGetProperty("nodes", out var nodes) && nodes.ValueKind == JsonValueKind.Object)
                 foreach (var n in nodes.EnumerateObject())
@@ -56,16 +57,53 @@ public class CheckHost
 
     public bool Busy => _one.CurrentCount == 0;
 
+    // GET с понятной ошибкой: статус и начало ответа сервера (а не «Response status code does not indicate success»).
+    // Ошибки сервера (5xx) и обрыв связи повторяются; 4xx — нет
+    async Task<string> GetAsync(string url, int attempts = 1)
+    {
+        Exception? last = null;
+        for (int i = 0; i < attempts; i++)
+        {
+            if (i > 0) await Task.Delay(2000);
+            try
+            {
+                using var r = await _http.GetAsync(url);
+                var body = await r.Content.ReadAsStringAsync();
+                if (r.IsSuccessStatusCode) return body;
+                var text = Regex.Replace(Regex.Replace(body, "<[^>]+>", " "), @"\s+", " ").Trim();
+                if (text.Length > 140) text = text[..140];
+                last = new Exception($"HTTP {(int)r.StatusCode}" + (text != "" ? ": " + text : ""));
+                if ((int)r.StatusCode < 500) break;
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException) { last = new Exception(ex.Message); }
+        }
+        throw last ?? new Exception("нет ответа");
+    }
+
+    // Запуск проверки. Сначала с российскими точками из списка check-host; если сервис отвечает ошибкой (устаревшие имена точек, сбой) —
+    // запасной запрос без списка (max_nodes): точки выбирает сам check-host, берутся только российские
+    async Task<(string json, bool onlyRu)> StartAsync(string target, List<string> nodes)
+    {
+        var q = Base + "/check-tcp?host=" + Uri.EscapeDataString(target);
+        try { return (await GetAsync(q + string.Concat(nodes.Select(n => "&node=" + Uri.EscapeDataString(n))), 2), false); }
+        catch (Exception ex)
+        {
+            Warn("check-host: запуск с российскими точками не удался (" + ex.Message + "), пробую запасной запрос");
+            try { return (await GetAsync(q + "&max_nodes=60", 2), true); }
+            catch (Exception ex2) { throw new Exception(ex.Message == ex2.Message ? ex.Message : ex.Message + "; запасной запрос: " + ex2.Message); }
+        }
+    }
+
     public async Task<Result> CheckTcpAsync(string target)
     {
         await _one.WaitAsync();
         try
         {
             var nodes = await RuNodesAsync();
-            var url = Base + "/check-tcp?host=" + Uri.EscapeDataString(target) + string.Concat(nodes.Select(n => "&node=" + Uri.EscapeDataString(n)));
+            var (startJson, onlyRu) = await StartAsync(target, nodes);
             string id, link;
             var cities = new Dictionary<string, string>();
-            using (var doc = JsonDocument.Parse(await _http.GetStringAsync(url)))
+            using (var doc = JsonDocument.Parse(startJson))
             {
                 var r = doc.RootElement;
                 id = J.S(r, "request_id");
@@ -74,9 +112,14 @@ public class CheckHost
                 if (link == "") link = Base + "/check-report/" + id;
                 if (r.TryGetProperty("nodes", out var ns) && ns.ValueKind == JsonValueKind.Object)
                     foreach (var n in ns.EnumerateObject())
-                        cities[n.Name] = n.Value.ValueKind == JsonValueKind.Array && n.Value.GetArrayLength() > 2 ? n.Value[2].GetString() ?? n.Name : n.Name;
+                        if (!onlyRu || (n.Value.ValueKind == JsonValueKind.Array && n.Value.GetArrayLength() > 0 && string.Equals(n.Value[0].GetString(), "ru", StringComparison.OrdinalIgnoreCase)))
+                            cities[n.Name] = n.Value.ValueKind == JsonValueKind.Array && n.Value.GetArrayLength() > 2 ? n.Value[2].GetString() ?? n.Name : n.Name;
             }
-            if (cities.Count == 0) foreach (var n in nodes) cities[n] = n;
+            if (cities.Count == 0)
+            {
+                if (onlyRu) throw new Exception("check-host не выбрал российских точек");
+                foreach (var n in nodes) cities[n] = n;
+            }
 
             // ждём результаты: точки отвечают за несколько секунд, null — ещё проверяет
             var points = new Dictionary<string, Point>();
@@ -86,7 +129,7 @@ public class CheckHost
                 await Task.Delay(2500);
                 try
                 {
-                    using var doc = JsonDocument.Parse(await _http.GetStringAsync(Base + "/check-result/" + Uri.EscapeDataString(id)));
+                    using var doc = JsonDocument.Parse(await GetAsync(Base + "/check-result/" + Uri.EscapeDataString(id)));
                     foreach (var n in doc.RootElement.EnumerateObject())
                     {
                         if (!cities.ContainsKey(n.Name) || points.ContainsKey(n.Name)) continue;
