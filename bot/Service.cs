@@ -74,7 +74,7 @@ public partial class Bot
         lock (_lock)
         {
             if (!_cfg.StatusEnabled)
-                return admin ? "Статус сервиса для пользователей выключен: настройки программы → telegram-бот → «статус сервиса для пользователей»." : "";
+                return admin ? "Статус сервиса для пользователей выключен. Включить: /settings → «Статус сервиса»." : "";
             if (_snap == null) return "Данные о серверах ещё не получены — попробуйте через минуту.";
             var now = DateTime.Now;
             var list = ServiceNodes(now);

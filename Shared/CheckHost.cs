@@ -83,24 +83,30 @@ public class CheckHost
     // Запуск проверки: ответы check-host на запуск (по одному на запрос).
     // Сначала все российские точки одним запросом. Если сервис отвечает ошибкой (одна из точек не работает, ограничение на число точек) —
     // запускаем по одной точке и берём те, что приняты
+    static DateTime _oneByOneUntil;   // запрос со всеми точками недавно не прошёл — сразу по одной
+
     async Task<List<string>> StartAsync(string target, List<string> nodes)
     {
         var q = Base + "/check-tcp?host=" + Uri.EscapeDataString(target);
-        try { return new List<string> { await GetAsync(q + string.Concat(nodes.Select(n => "&node=" + Uri.EscapeDataString(n)))) }; }
-        catch (Exception ex)
+        if (DateTime.Now >= _oneByOneUntil)
         {
-            Warn("check-host: запуск со всеми российскими точками не удался (" + ex.Message + "), запускаю по одной");
-            var ok = new List<string>();
-            var lastError = ex.Message;
-            foreach (var n in nodes)
+            try { return new List<string> { await GetAsync(q + string.Concat(nodes.Select(n => "&node=" + Uri.EscapeDataString(n)))) }; }
+            catch (Exception ex)
             {
-                try { ok.Add(await GetAsync(q + "&node=" + Uri.EscapeDataString(n))); }
-                catch (Exception e2) { lastError = e2.Message; }
-                await Task.Delay(300);
+                _oneByOneUntil = DateTime.Now.AddHours(1);
+                Warn("check-host: запуск со всеми российскими точками не удался (" + ex.Message + "), запускаю по одной");
             }
-            if (ok.Count == 0) throw new Exception(lastError);
-            return ok;
         }
+        var ok = new List<string>();
+        var lastError = "check-host не ответил";
+        foreach (var n in nodes)
+        {
+            try { ok.Add(await GetAsync(q + "&node=" + Uri.EscapeDataString(n))); }
+            catch (Exception e2) { lastError = e2.Message; }
+            await Task.Delay(300);
+        }
+        if (ok.Count == 0) throw new Exception(lastError);
+        return ok;
     }
 
     public async Task<Result> CheckTcpAsync(string target)

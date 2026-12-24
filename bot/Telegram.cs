@@ -219,10 +219,14 @@ public class Telegram
         {
             try { await _signal.WaitAsync(TimeSpan.FromSeconds(10), ct); }
             catch (OperationCanceledException) { return; }
+            object? failing = null;
+            int fails = 0;
             while (_queue.TryPeek(out var m))
             {
                 if (DateTime.Now - m.At > TimeSpan.FromMinutes(30)) { _queue.TryDequeue(out _); continue; }   // устаревшее не шлём
                 bool done;
+                int pause = 5;
+                bool limited = false;
                 try
                 {
                     HttpResponseMessage res;
@@ -256,12 +260,28 @@ public class Telegram
                     {
                         int code = (int)res.StatusCode;
                         if (!res.IsSuccessStatusCode) Log.Write($"отправка в {m.Chat}: " + await Describe(res));
+                        if (code == 429)
+                        {   // Telegram сам говорит, сколько ждать
+                            limited = true;
+                            try
+                            {
+                                using var d = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct));
+                                pause = Math.Clamp((int)J.N(d.RootElement, "parameters", "retry_after"), 1, 120);
+                            }
+                            catch (JsonException) { }
+                        }
                         done = code < 500 && code != 429;   // ошибки настройки и «бот заблокирован» (4xx) не повторяем
                     }
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
                 catch (Exception ex) { Log.Write("отправка: " + ex.Message); done = false; }
-                if (!done) { try { await Task.Delay(5000, ct); } catch (OperationCanceledException) { return; } break; }
+                if (!done)
+                {
+                    if (!ReferenceEquals(failing, m)) { failing = m; fails = 0; }
+                    if (!limited && ++fails >= 6) { Log.Write($"отправка в {m.Chat}: не вышло за {fails} попыток, сообщение пропущено"); _queue.TryDequeue(out _); continue; }
+                    try { await Task.Delay(pause * 1000, ct); } catch (OperationCanceledException) { return; }
+                    continue;
+                }
                 _queue.TryDequeue(out _);
                 await Task.Delay(40, ct);   // не упираться в лимиты Telegram при рассылке
             }

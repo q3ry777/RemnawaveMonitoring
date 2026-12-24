@@ -111,7 +111,36 @@ public partial class Bot
     bool IsAdmin(string chat) => _cfg.Chats.Contains(chat) || _cfg.Observers.ContainsKey(chat);
 
     // ---- опрос панели ----
+    // Ответы, ждущие панель, не держат очередь сообщений: остальные пользователи отвечаются сразу
+    void Background(Func<Task> work) => _ = Task.Run(async () =>
+    {
+        try { await work(); }
+        catch (Exception ex) { Log.Write("ошибка обработчика: " + ex.Message); }
+    });
+
+    // Опрос панели — по одному; события вебхуков за несколько секунд объединяются в один опрос
+    readonly SemaphoreSlim _refreshLock = new(1, 1);
+    int _refreshQueued;
+
+    void QueueRefresh()
+    {
+        if (Interlocked.Exchange(ref _refreshQueued, 1) == 1) return;
+        Background(async () =>
+        {
+            await Task.Delay(3000);
+            Interlocked.Exchange(ref _refreshQueued, 0);
+            await RefreshAsync();
+        });
+    }
+
     async Task RefreshAsync()
+    {
+        await _refreshLock.WaitAsync();
+        try { await RefreshCoreAsync(); }
+        finally { _refreshLock.Release(); }
+    }
+
+    async Task RefreshCoreAsync()
     {
         try
         {
@@ -405,7 +434,7 @@ public partial class Bot
     }
 
     // ---- вебхуки панели: события приходят сразу ----
-    async Task OnWebhookAsync(string ev, JsonElement data)
+    Task OnWebhookAsync(string ev, JsonElement data)
     {
         Log.Write("вебхук: " + ev);
         string Name(JsonElement e) => J.S(e, "username") is { Length: > 0 } un ? un : J.S(e, "name");
@@ -476,7 +505,8 @@ public partial class Bot
             }
         }
         // изменения пользователя — сразу освежить данные (кабинет, напоминания)
-        if (ev.StartsWith("user.")) await RefreshAsync();
+        if (ev.StartsWith("user.")) QueueRefresh();
+        return Task.CompletedTask;
     }
 
     static string UserBrief(JsonElement u)
@@ -696,7 +726,7 @@ public partial class Bot
                 "/start" or "/help" => AdminHelp,
                 "/status" => BuildStatus(),
                 "/nodes" => BuildNodes(),
-                "/users" => await BuildUsersAsync(),
+                "/users" => null,
                 "/problems" => BuildProblems(),
                 "/version" => await BuildVersionAsync(),
                 "/dnd" => Dnd(chat, arg),
@@ -712,7 +742,8 @@ public partial class Bot
                 "" => "Не понял. Команды — кнопками внизу или /help.",
                 _ => "Не знаю такой команды.\n\n" + AdminHelp,
             };
-            if (cmd == "/my") { await ShowMyAsync(chat); return; }
+            if (cmd == "/my") { Background(() => ShowMyAsync(chat)); return; }
+            if (cmd == "/users") { Background(async () => _tg.Send(chat, await BuildUsersAsync(), AdminKeyboard(chat))); return; }
             if (cmd == "/pay") { StartPay(chat); return; }
             if (cmd == "/broadcast") { PrepareBroadcast(chat, arg); return; }
             if (cmd == "/check") { await StartCheckAsync(chat, arg); return; }
@@ -766,10 +797,10 @@ public partial class Bot
                                (_cfg.UserReminders && !_state.NoRemind.Contains(chat) ? "\nЯ напомню, когда подписка будет истекать или закончится трафик." : "") +
                                (_cfg.StatusEnabled ? "\nКнопка «Статус сервиса» покажет, всё ли работает." : ""),
                          UserKeyboard(chat));
-                await ShowMyAsync(chat);
+                Background(() => ShowMyAsync(chat));
                 break;
             default:
-                await ShowMyAsync(chat);
+                Background(() => ShowMyAsync(chat));
                 break;
         }
     }
@@ -970,7 +1001,8 @@ public partial class Bot
         if (kind == "traf")
         {
             await _tg.AnswerCallbackAsync(id);
-            await ShowTrafficAsync(chat, colon > 0 ? data[(colon + 1)..] : "*");
+            var which = colon > 0 ? data[(colon + 1)..] : "*";
+            Background(() => ShowTrafficAsync(chat, which));
             return;
         }
         if (!data.StartsWith("sub:")) { await _tg.AnswerCallbackAsync(id); return; }
@@ -978,7 +1010,7 @@ public partial class Bot
         var u = SubsOf(chat).FirstOrDefault(x => (x.UserUuid != "" ? x.UserUuid : x.Username) == key);
         if (u == null) { await _tg.AnswerCallbackAsync(id, "Подписка не найдена"); return; }   // чужие подписки не показываем
         await _tg.AnswerCallbackAsync(id);
-        await ShowSubAsync(chat, u);
+        Background(() => ShowSubAsync(chat, u));
     }
 
     async Task ShowSubAsync(string chat, UserRow u)
@@ -1198,6 +1230,14 @@ public partial class Bot
         var users = keys.Select(k => mine.FirstOrDefault(x => Key(x) == k)).Where(u => u != null && Payable(u)).Select(u => u!).ToList();
         var plan = _cfg.PayPlans.FirstOrDefault(p => p.months == months);
         if (users.Count == 0 || plan.months == 0) { error = "Тариф или подписки не найдены — начните заново"; return null; }
+        var wanted = users.Select(Key).ToList();
+        lock (_lock)
+        {
+            if (_state.Payments.Any(x => x.Chat == chat && x.Status is "sent" or "busy" && x.Keys().Intersect(wanted).Any()))
+            { error = "Заявка на эту подписку уже на проверке — дождитесь решения администратора"; return null; }
+            var same = _state.Payments.LastOrDefault(x => x.Chat == chat && x.Status == "new" && x.Months == months && x.Price == plan.price && x.Keys().SequenceEqual(wanted));
+            if (same != null) return same;
+        }
         var pay = new Payment
         {
             Id = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(4)).ToLowerInvariant(),
@@ -1208,7 +1248,11 @@ public partial class Bot
         lock (_lock)
         {
             _state.Payments.Add(pay);
-            if (_state.Payments.Count > 500) _state.Payments.RemoveRange(0, _state.Payments.Count - 500);
+            if (_state.Payments.Count > 500)
+            {   // чистим только закрытые и брошенные, заявки на проверке не теряются
+                var extra = _state.Payments.Where(x => x.Status is not ("sent" or "busy")).Take(_state.Payments.Count - 500).ToHashSet();
+                _state.Payments.RemoveAll(extra.Contains);
+            }
             _paySel.Remove(chat);
             _state.Save(_cfg.DataDir);
         }
@@ -1522,7 +1566,7 @@ public partial class Bot
     {
         lock (_lock)
         {
-            if (!_cfg.PayEnabled) return "Оплата выключена (настройки программы → telegram-бот → оплата).";
+            if (!_cfg.PayEnabled) return "Оплата выключена. Включить: /settings → «Оплата».";
             var list = _state.Payments.Where(p => p.Status is "sent" or "ok" or "no" or "busy").OrderByDescending(p => p.Created).ToList();
             var now = DateTime.Now;
             var month = list.Where(p => p.Status == "ok" && p.Done?.Year == now.Year && p.Done?.Month == now.Month).ToList();
@@ -1660,7 +1704,7 @@ public partial class Bot
         while (!ct.IsCancellationRequested)
         {
             await RefreshIpsAsync();
-            try { await Task.Delay(TimeSpan.FromMinutes(1), ct); }
+            try { await Task.Delay(TimeSpan.FromMinutes(3), ct); }
             catch (OperationCanceledException) { return; }
         }
     }

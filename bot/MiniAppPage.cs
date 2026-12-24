@@ -579,7 +579,7 @@ pre.det{white-space:pre-wrap;word-break:break-word;font:13px 'JetBrains Mono',ui
     app.scrollTop = scroll;
   }
 
-  function refresh() { if (S.tab !== 'set' && S.tab !== 'pay' && !document.querySelector('.ov')) load(); }
+  function refresh() { if (S.tab !== 'set' && S.tab !== 'pay' && !document.querySelector('.ov') && !document.querySelector('.proof')) load(); }
   load();
   setInterval(refresh, 60000);
 })();
