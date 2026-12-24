@@ -191,8 +191,6 @@ public partial class Bot
         }
     }
 
-    int _ruBusy;   // перепроверка из РФ по кнопке: одна за раз
-
     static async Task<JsonElement?> MiniBodyAsync(HttpListenerContext ctx)
     {
         if (ctx.Request.ContentLength64 > 20000) return null;
@@ -253,12 +251,12 @@ public partial class Bot
             }
             case "/api/admin/recheck":
             {
-                if (Interlocked.CompareExchange(ref _ruBusy, 1, 0) != 0) return Ok(new { busy = true });
+                if (_cfg.CheckIntervalMin <= 0) return Ok(new { message = "Автопроверка выключена: разовую проверку делайте командой /check" });
+                if (_ruRun.CurrentCount == 0) return Ok(new { busy = true });
                 _ = Task.Run(async () =>
                 {
                     try { await RuCheckOnceAsync(CancellationToken.None); }
                     catch (Exception ex) { Log.Write("перепроверка из РФ: " + ex.Message); }
-                    finally { Interlocked.Exchange(ref _ruBusy, 0); }
                 });
                 return Ok(new { started = true });
             }

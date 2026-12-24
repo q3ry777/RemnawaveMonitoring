@@ -358,6 +358,13 @@ public partial class App : Application
         while (true)
         {
             int min = _s.RuCheckMin;
+            if (min <= 0 && _ruState.Count > 0)
+            {   // выключили — инциденты автопроверки больше некому закрыть
+                foreach (var key in _log.ActiveKeys.Where(k => k.EndsWith("|ru")).ToList()) _log.Resolve(key);
+                _ruState.Clear();
+                SyncJournalUi();
+                _win?.SetRuStatus("");
+            }
             if (min > 0 && DateTime.Now - last >= TimeSpan.FromMinutes(Math.Max(10, min)))
             {
                 bool ran;

@@ -280,9 +280,12 @@ public partial class Bot
         try { await Task.Delay(TimeSpan.FromMinutes(2), ct); }   // первые данные панели и ничего лишнего сразу после запуска
         catch (OperationCanceledException) { return; }
         var last = DateTime.MinValue;
+        var wasOn = true;
         while (!ct.IsCancellationRequested)
         {
             int min = _cfg.CheckIntervalMin;   // меняется в боте (/settings) на лету
+            if (min > 0) wasOn = true;
+            else if (wasOn && _ruRun.CurrentCount > 0) { ClearRuIncidents(); wasOn = false; }
             if (min > 0 && DateTime.Now - last >= TimeSpan.FromMinutes(min))
             {
                 last = DateTime.Now;
@@ -295,7 +298,27 @@ public partial class Bot
         }
     }
 
+    readonly SemaphoreSlim _ruRun = new(1, 1);   // расписание и кнопка «перепроверить» не должны идти одновременно
+
     async Task RuCheckOnceAsync(CancellationToken ct)
+    {
+        if (!await _ruRun.WaitAsync(0, ct)) return;
+        try { await RuCheckCoreAsync(ct); }
+        finally { _ruRun.Release(); }
+    }
+
+    // Автопроверку выключили: её инциденты больше некому закрыть
+    void ClearRuIncidents()
+    {
+        lock (_lock)
+        {
+            foreach (var key in _log.ActiveKeys.Where(k => k.EndsWith("|ru")).ToList()) _log.Resolve(key);
+            _state.RuCheck.Clear();
+        }
+        Save();
+    }
+
+    async Task RuCheckCoreAsync(CancellationToken ct)
     {
         List<NodeRow> nodes;
         Dictionary<string, string> state;
@@ -1313,12 +1336,30 @@ public partial class Bot
         var keys = p.Keys();
         var names = p.AllNames();
         var errors = new List<string>();
+        var already = new List<string>();
+        await RefreshAsync();   // свежие сроки: от них считаем и по ним проверяем прошлую попытку
+        if (_panelError != "")
+        {
+            lock (_lock) { p.Status = "sent"; _state.Save(_cfg.DataDir); }
+            return "Панель не отвечает — повторите позже";
+        }
         for (int k = 0; k < keys.Count; k++)
         {
             if (p.DoneItems.ContainsKey(keys[k])) continue;
             var name = k < names.Count ? names[k] : keys[k];
             var u = UserByKey(keys[k]);
             if (u == null) { errors.Add($"«{name}»: пользователь не найден в панели"); continue; }
+            var current = ExpireOf(u);
+            if (p.Before.TryGetValue(keys[k], out var from))
+            {
+                if (Payment.AlreadyExtended(current, from, p.Months))
+                {
+                    lock (_lock) { p.DoneItems[keys[k]] = current!.Value.ToLocalTime().ToString("dd.MM.yyyy"); _state.Save(_cfg.DataDir); }
+                    already.Add(name);
+                    continue;
+                }
+            }
+            else lock (_lock) { p.Before[keys[k]] = current is DateTimeOffset ce && ce > Api.Now ? ce : Api.Now; _state.Save(_cfg.DataDir); }
             try
             {
                 var newExp = await _api.ExtendUserAsync(_cfg.Writer, u, p.Months);
@@ -1341,7 +1382,7 @@ public partial class Bot
                 ? $"✅ Оплата получена, спасибо! Подписка «{names[0]}» продлена до {p.NewExpire}."
                 : "✅ Оплата получена, спасибо! Продлено:\n" + string.Join("\n", keys.Select((key, k) => $"• «{(k < names.Count ? names[k] : key)}» — до {p.DoneItems[key]}"));
             _tg.Send(p.Chat, userText, ChatKeyboard(p.Chat));
-            foreach (var a in _cfg.Chats) _tg.Send(a, $"✅ Оплата подтверждена: +{MonthsText(p.Months)}, {Money(p.Amount)} → {Summary()}", AdminKeyboard(a));
+            foreach (var a in _cfg.Chats) _tg.Send(a, $"✅ Оплата подтверждена: +{MonthsText(p.Months)}, {Money(p.Amount)} → {Summary()}" + (already.Count > 0 ? $"\nСрок уже был продлён прошлой попыткой, повторно не продлевал: {string.Join(", ", already)}. Проверьте срок в панели." : ""), AdminKeyboard(a));
             Log.Write($"оплата подтверждена: {Summary()}");
             await RefreshAsync();
             return keys.Count == 1 ? "Продлено до " + p.NewExpire : $"Продлено: {keys.Count}";

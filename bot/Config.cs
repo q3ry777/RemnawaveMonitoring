@@ -154,7 +154,11 @@ public class BotConfig : IPanelConfig
             SaveSettings();
             Log.Write("настройки: settings.json создан из .env — дальше они меняются в боте (/settings)");
         }
-        catch (Exception ex) { Log.Write("настройки: не удалось прочитать settings.json, работаю по .env: " + ex.Message); }
+        catch (Exception ex)
+        {
+            try { File.Copy(SettingsPath, SettingsPath + ".bad", true); } catch { }   // следующее сохранение перезапишет файл
+            Log.Write("настройки: не удалось прочитать settings.json, работаю по .env: " + ex.Message);
+        }
     }
 
     public void SaveSettings()
@@ -262,10 +266,27 @@ public class BotState
 
     static string PathIn(string dir) => System.IO.Path.Combine(dir, "state.json");
 
+    static BotState? Read(string path)
+    {
+        try { return JsonSerializer.Deserialize<BotState>(File.ReadAllText(path)); }
+        catch { return null; }
+    }
+
     public static BotState Load(string dir)
     {
-        try { return JsonSerializer.Deserialize<BotState>(File.ReadAllText(PathIn(dir))) ?? new(); }
-        catch { return new(); }
+        var path = PathIn(dir);
+        var state = Read(path);
+        if (state != null) { try { File.Copy(path, path + ".bak", true); } catch { } }
+        else if (File.Exists(path) || File.Exists(path + ".bak"))
+        {
+            // файл повреждён или пропал: сохраняем его отдельно и берём копию с прошлого запуска, чтобы не потерять оплаты
+            if (File.Exists(path)) { try { File.Copy(path, path + ".bad-" + DateTime.Now.ToString("yyyyMMdd-HHmmss"), true); } catch { } }
+            state = Read(path + ".bak");
+            Log.Write("состояние state.json не читается: " + (state != null ? "взята копия с прошлого запуска" : "начинаю с пустого, повреждённый файл сохранён рядом"));
+        }
+        state ??= new();
+        foreach (var p in state.Payments.Where(p => p.Status == "busy")) p.Status = "sent";   // перезапуск во время подтверждения
+        return state;
     }
 
     public void Save(string dir)
@@ -333,6 +354,12 @@ public class Payment
     public List<string> Names { get; set; } = new();
     public Dictionary<string, string> DoneItems { get; set; } = new();   // продлённые: ключ подписки → новая дата
     public int Price { get; set; }                                        // цена за одну подписку
+    public Dictionary<string, DateTimeOffset> Before { get; set; } = new();   // от какого срока продлевали (до первой попытки)
+
+    // Прошлая попытка всё-таки дошла до панели (ответ не получен): срок уже не меньше «было + месяцы»
+    public static bool AlreadyExtended(DateTimeOffset? current, DateTimeOffset from, int months) =>
+        current is DateTimeOffset c && c >= from.AddMonths(months).AddDays(-1.5);
+
     public List<string> Proofs { get; set; } = new();                     // file_id присланных скриншотов (для мини-приложения), последние 5
 
     public List<string> Keys() => Items.Count > 0 ? Items : new List<string> { UserUuid };

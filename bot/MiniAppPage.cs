@@ -392,7 +392,7 @@ pre.det{white-space:pre-wrap;word-break:break-word;font:13px 'JetBrains Mono',ui
     var rc = btn(S.busyRu ? 'Идёт проверка…' : 'Перепроверить', 'btn', function () {
       if (S.busyRu) return; S.busyRu = true; render();
       api('/api/admin/recheck').then(function (r) {
-        toast(r.busy ? 'Проверка уже идёт' : 'Проверка запущена: о смене состояния придёт сообщение', 3000);
+        toast(r.message || (r.busy ? 'Проверка уже идёт' : 'Проверка запущена: о смене состояния придёт сообщение'), 3500);
         setTimeout(function () { S.busyRu = false; render(); }, 8000);
       }).catch(function (e) { S.busyRu = false; fail(e); render(); });
     });

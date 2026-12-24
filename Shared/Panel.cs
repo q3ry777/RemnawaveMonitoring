@@ -6,6 +6,7 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 
@@ -236,7 +237,7 @@ public class Api
 
     public async Task<(string users, string nodes, string metrics, string billing)> FetchAsync(IPanelConfig s)
     {
-        var u = GetAsync(s, "/api/users?size=1000&start=0");
+        var u = FetchUsersAsync(s);
         var n = GetAsync(s, "/api/nodes");
         var m = GetOptionalAsync(s, "/api/system/nodes/metrics");
         var b = GetOptionalAsync(s, "/api/infra-billing/nodes");
@@ -419,6 +420,40 @@ public class Api
             res[J.S(n, "uuid")] = ports;
         }
         return res;
+    }
+
+    // Все пользователи: панель отдаёт не больше 1000 за запрос
+    async Task<string> FetchUsersAsync(IPanelConfig s)
+    {
+        var pages = new List<string> { await GetAsync(s, "/api/users?size=1000&start=0") };
+        var (count, total) = UsersInPage(pages[0]);
+        while (count < total)
+        {
+            var page = await GetAsync(s, $"/api/users?size=1000&start={count}");
+            var got = UsersInPage(page).count;
+            if (got == 0) break;
+            pages.Add(page);
+            count += got;
+        }
+        return MergeUserPages(pages);
+    }
+
+    static (int count, int total) UsersInPage(string json)
+    {
+        var r = JsonNode.Parse(json)?["response"];
+        var count = (r?["users"] as JsonArray)?.Count ?? 0;
+        return (count, r?["total"] is JsonValue v && v.TryGetValue<int>(out var t) ? t : count);
+    }
+
+    // Склеивает страницы /api/users в ответ того же вида
+    public static string MergeUserPages(IReadOnlyList<string> pages)
+    {
+        if (pages.Count == 1) return pages[0];
+        var root = JsonNode.Parse(pages[0])!;
+        var users = root["response"]!["users"]!.AsArray();
+        foreach (var page in pages.Skip(1))
+            foreach (var x in JsonNode.Parse(page)!["response"]!["users"]!.AsArray()) users.Add(x?.DeepClone());
+        return root.ToJsonString();
     }
 
     public static async Task<string> FetchMetricsAsync(string url, string user, string pass)
